@@ -1,0 +1,160 @@
+import warnings
+import logging
+import time
+import requests
+import schedule
+import pandas as pd
+import numpy as np
+from hmmlearn.hmm import GaussianHMM
+from binance.client import Client
+
+# Uyarıları terminalden temizle
+warnings.filterwarnings("ignore")
+logging.getLogger("hmmlearn").setLevel(logging.ERROR)
+np.seterr(all='ignore')
+
+# --- KULLANICI BİLGİLERİ ---
+TELEGRAM_TOKEN = "8506868183:AAGOM3KgLqtxTrUJ8CnHhyJXHR40XWxgNmA"
+CHAT_ID = "7234643495"
+
+# "Read-Only" (Sadece Okuma) Binance API Bilgilerini Buraya Gir
+BINANCE_API_KEY = "SENIN_API_KEYINI_BURAYA_YAZ"
+BINANCE_SECRET = "SENIN_SECRET_KEYINI_BURAYA_YAZ"
+
+# Takip edilecek majör/hacimli koinler (İstediğini ekle/çıkar)
+KOIN_LISTESI = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "AVAXUSDT",
+    "XRPUSDT", "DOGEUSDT", "LINKUSDT", "NEARUSDT", "ADAUSDT"
+]
+
+def telegram_gonder(mesaj):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        requests.post(url, json={"chat_id": CHAT_ID, "text": mesaj, "parse_mode": "Markdown"})
+    except:
+        pass
+
+# --- MATEMATİKSEL MOTORLAR ---
+class KalmanFiltresi1D:
+    def __init__(self, Q=1e-5, R=1e-2):
+        self.Q = Q
+        self.R = R
+        self.x_hat = None
+        self.P = 1.0
+
+    def filtrele(self, z):
+        if self.x_hat is None:
+            self.x_hat = z
+            return self.x_hat
+        x_hat_prime = self.x_hat
+        P_prime = self.P + self.Q
+        K = P_prime / (P_prime + self.R)
+        self.x_hat = x_hat_prime + K * (z - x_hat_prime)
+        self.P = (1 - K) * P_prime
+        return self.x_hat
+
+class MathEngine:
+    @staticmethod
+    def fractional_difference(series, d=0.4, window=100):
+        w = [1.]
+        for k in range(1, window):
+            w_ = -w[-1] / k * (d - k + 1)
+            w.append(w_)
+        w = np.array(w[::-1]).reshape(-1, 1)
+        res = np.zeros(len(series))
+        for i in range(window, len(series)):
+            res[i] = np.dot(w.T, series[i - window + 1 : i + 1])[0]
+        return res
+
+# --- BEYİN SİSTEMİ ---
+class QuantEngine:
+    @staticmethod
+    def analiz(sembol, client):
+        try:
+            # 1. Binance'ten Veri Çek (15 Dakikalık, Son 250 Mum)
+            klines = client.get_klines(symbol=sembol, interval=Client.KLINE_INTERVAL_15MINUTE, limit=250)
+            if len(klines) < 200: return None
+            
+            # Kapanış fiyatlarını al
+            fiyatlar = np.array([float(k[4]) for k in klines])
+            
+            # 2. Kalman Filtresi (İğneleri Temizle)
+            kf = KalmanFiltresi1D(Q=1e-5, R=1e-2)
+            kalman_fiyatlar = np.array([kf.filtrele(f) for f in fiyatlar])
+            
+            # 3. Logaritmik Dönüşüm ve Fraksiyonel Fark
+            log_fiyatlar = np.log(kalman_fiyatlar)
+            frac_diff = MathEngine.fractional_difference(log_fiyatlar, d=0.4, window=100)
+            
+            # Isınma süresini çöpe at
+            frac_temiz = frac_diff[100:]
+            
+            # 4. Deterministik HMM (Rejim Tespiti)
+            obs = np.column_stack([frac_temiz])
+            model = GaussianHMM(n_components=3, covariance_type="full", n_iter=500, tol=0.1, random_state=42, init_params="stmc")
+            
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore")
+                model.fit(obs)
+                
+            rejimler = model.predict(obs)
+            ort = [frac_temiz[rejimler == i].mean() for i in range(3)]
+            sirali = np.argsort(ort) # 0: Ayı, 1: Testere, 2: Boğa
+            
+            son_rejim = rejimler[-1]
+            son_frac = frac_temiz[-1]
+            skor = son_frac * 1000 # Skoru virgülden kurtarıp okunabilir yapıyoruz
+
+            # Sinyal Üretimi
+            if son_rejim == sirali[2] and son_frac > 0.0005:
+                return {"durum": "AL", "skor": skor}
+            elif son_rejim == sirali[0] or son_frac < -0.0005:
+                return {"durum": "SAT", "skor": skor}
+            else:
+                return {"durum": "BEKLE", "skor": 0}
+        except Exception as e:
+            return None
+
+def tarama_yap():
+    print(f"⏰ Kripto Taraması Başladı: {time.strftime('%H:%M:%S')}")
+    # Client'ı her taramada tazeleyerek bağlantı kopmalarını engelliyoruz
+    client = Client(BINANCE_API_KEY, BINANCE_SECRET)
+    sonuclar = []
+
+    for koin in KOIN_LISTESI:
+        res = QuantEngine.analiz(koin, client)
+        if res:
+            res["sembol"] = koin
+            sonuclar.append(res)
+        time.sleep(0.5) # API Rate Limit'e takılmamak için
+
+    al_listesi = sorted([x for x in sonuclar if x["durum"] == "AL"], key=lambda x: x["skor"], reverse=True)
+    sat_listesi = sorted([x for x in sonuclar if x["durum"] == "SAT"], key=lambda x: x["skor"])
+
+    # --- TELEGRAM MESAJI OLUŞTUR ---
+    mesaj = f"🚀 *BINANCE QUANT RAPORU ({time.strftime('%H:%M')})*\n\n"
+    
+    mesaj += "🟢 *GÜÇLÜ AL (Boğa/Kalman Onaylı)*\n"
+    if al_listesi:
+        for x in al_listesi: mesaj += f"• `{x['sembol']}` (Skor: {x['skor']:.2f})\n"
+    else: mesaj += "_Sinyal Yok_\n"
+
+    mesaj += "\n🔴 *GÜÇLÜ SAT (Ayı/Düşüş)*\n"
+    if sat_listesi:
+        for x in sat_listesi: mesaj += f"• `{x['sembol']}` (Skor: {x['skor']:.2f})\n"
+    else: mesaj += "_Sinyal Yok_\n"
+
+    mesaj += "\n_Matematik: Fractional Diff + Kalman + HMM_"
+
+    telegram_gonder(mesaj)
+    print("✅ Rapor Telegram'a gönderildi. Bir sonraki tarama 15 dk sonra.")
+
+# Zamanlayıcı
+schedule.every(15).minutes.do(tarama_yap)
+
+if __name__ == "__main__":
+    print("🤖 Binance Telegram Botu Başlatıldı...")
+    tarama_yap() # İlk taramayı anında yap
+    while True:
+        schedule.run_pending()
+        time.sleep(1)
